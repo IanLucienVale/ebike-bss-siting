@@ -1,0 +1,447 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,enumitem,hyperref,algorithm,algpseudocode}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\newtheorem{prop}{Proposition}
+\newtheorem{remark}{Remark}
+\setlist{itemsep=2pt,topsep=3pt}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+
+\title{Choice-Based Siting of Battery-Swapping Stations for Delivery E-Bikes:\\
+\large A Two-Stage Stochastic Program with Endogenous Station Loads,\\ Strengthened MNL Formulations, and Branch-and-Benders-Cut}
+\author{Hongyi (Ian) Zhu}
+\date{Working paper, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Battery-swapping cabinets are being considered as a safer charging option for urban food-delivery e-bikes.
+Where cabinets are placed determines not only how many riders can swap but also \emph{where and when} they swap:
+a rider on a delivery or repositioning leg swaps at whichever open cabinet near the route is most attractive.
+We formulate joint cabinet siting and battery allocation as a two-stage stochastic mixed-integer program in which rider
+choice among route-feasible cabinets follows a multinomial logit (MNL) model and the resulting station--period loads
+enter a time-expanded battery-inventory recourse with charging lag and rebalancing.
+The exact linearization of MNL shares makes the master problem's linear relaxation very weak (a 29--37\% gap on our instances), so that a
+standard branch-and-Benders-cut is slower than solving the extensive form directly. Adding two families of valid inequalities
+that exploit the MNL structure (single-site share bounds and tangent cuts on the outside-option share) closes the relaxation
+gap to 0.4--1.1\%. With these inequalities, branch-and-Benders-cut solves all test instances with 30 scenarios to optimality in
+86--114~s, on average about $6\times$ faster than the extensive form with the same solver.
+With 300 scenarios (a 1.29M-variable extensive form), it solves all three test instances in 657--920~s; the extensive form with the same
+inequalities solves two of three within an hour, and without them none.
+In a case study for Manhattan and western Brooklyn built from restaurant-inspection and LEHD employment data and calibrated to the hourly
+swap profile of NYC DOT's 2024 pilot, the model agrees with the pilot on its most- and least-used sites, although restaurant density alone ranks them the same way.
+Optimal layouts serve on average 47\% more swaps out of sample than siting by restaurant density, and 2.2 times as many as the pilot and requested sites.
+A per-site power cap makes the problem much harder: within one hour the method leaves gaps of 5--64\%.
+\end{abstract}
+
+\section{Motivation and contribution}
+Lithium-ion battery fires from e-bikes charged indoors have made public charging and battery swapping a policy priority in
+New York City, where about 65{,}000 people worked as food-delivery workers in 2022, 46\% of them on e-bikes \cite{dotpilot}.
+In NYC DOT's 2024 pilot (five sites, 118 delivery workers, March--September 2024), 12{,}100 battery swaps were recorded, at-home charging among
+participants fell by 35\%, and use was extremely uneven across sites: Cooper Square (East Village) accounted for 59\% of all transactions and the
+Brooklyn Army Terminal for 2\% \cite{dotpilot}. Participants also reported not finding enough fully charged batteries and asked for more cabinets
+and more capacity at existing sites. DOT's Public E-Bike Charging (PEC) program
+will now create a network of battery-swapping and charging cabinets on public sidewalks, sited ``in the places where delivery workers need them most:
+the busy commercial corridors where they work,'' with locations being refined after community outreach \cite{nycdot}.
+Which corridors, and how many batteries each cabinet should hold, is exactly the siting-and-sizing question studied here: the pilot shows
+that location drives use (``location matters'' is one of its key lessons) and that battery stock, not only cabinet count, limits service.
+Siting such cabinets differs from classical facility location in two ways.
+First, riders \emph{choose}: whether and where a rider swaps depends on the detour to each cabinet and on their remaining charge,
+so the demand a cabinet receives is endogenous to the whole layout.
+Second, cabinets hold a finite stock of batteries that recharge with a lag, so the \emph{timing} of the loads matters,
+not only their daily totals.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\item A two-stage stochastic program in which rider classes are defined by (route, state of charge, start period);
+choice among route-feasible cabinets is MNL and linearized exactly; the station--period load is a linear function of the
+choice variables; and the recourse is a time-expanded inventory network with charging lag and rebalancing (Section~\ref{sec:model}).
+\item Optimality cuts whose decision dependence enters only through the coefficients of the choice variables (Section~\ref{sec:benders}).
+\item Two families of valid inequalities for the MNL linearization, adapted from choice-based facility location
+\cite{haase2014,ljubic2018}, which close almost all of the relaxation gap (Section~\ref{sec:strength}).
+\item A branch-and-Benders-cut implementation (Gurobi lazy-constraint callbacks, persistent recourse LP, in-out stabilized LP warm start)
+and computational evidence that strengthening and decomposition are complementary (Section~\ref{sec:exp}).
+\item A data-driven NYC case study with a per-site charging-power constraint, calibrated to and validated against the 2024 pilot (Section~\ref{sec:nyc}).
+\end{enumerate}
+
+\section{Model}\label{sec:model}
+\subsection{Sets and data}
+\begin{center}\footnotesize
+\begin{tabular}{ll}
+\toprule
+$J$ & candidate cabinet sites \\
+$T=\{1,\dots,|T|\}$ & 30-minute periods of a service day \\
+$R$ & rider classes; class $r$ = (route $\pi_r$, state-of-charge bin $e_r$, start period) \\
+$S$ & scenarios; $m_{rs}\ge 0$ = number of class-$r$ riders needing a swap in scenario $s$ \\
+$K_r\subseteq J$ & sites reachable from some node of $\pi_r$ with detour $\le\delta$ before the charge reserve is reached \\
+$t_{rj}$ & period in which a class-$r$ rider would arrive at $j\in K_r$ \\
+$v_{rj},\ v_{r0}$ & MNL attractions of site $j$ (decreasing in detour) and of not swapping (increasing in charge) \\
+$P,\ Y,\ \bar y$ & number of cabinets, total batteries, batteries per cabinet \\
+$L,\ \Delta,\ G,\ \epsilon$ & charging lag, rebalancing lag, rebalancing capacity per period, rebalancing cost \\
+\bottomrule
+\end{tabular}
+\end{center}
+$K_r$, $t_{rj}$, $v_{rj}$ and $v_{r0}$ are computed from the routes before optimization and do not depend on the decisions.
+
+\subsection{First stage: siting, batteries and rider choice}
+Decisions $x_j\in\{0,1\}$ (open site $j$), $y_j\in\mathbb Z_+$ (batteries at $j$), and choice shares $z_{rj}$, $z_{r0}$. With $a_{rj}=v_{rj}/v_{r0}$,
+\begin{align}
+& \textstyle\sum_j x_j\le P,\qquad \sum_j y_j\le Y,\qquad y_j\le \bar y\,x_j, \label{eq:budget}\\
+& z_{r0}+\textstyle\sum_{j\in K_r} z_{rj}=1, \label{eq:sum}\\
+& z_{rj}\le x_j,\qquad z_{rj}\le a_{rj}z_{r0},\qquad z_{rj}\ge a_{rj}z_{r0}-a_{rj}(1-x_j),\qquad z\ge0. \label{eq:mnl}
+\end{align}
+For $x\in\{0,1\}^J$, \eqref{eq:sum}--\eqref{eq:mnl} admit exactly one solution, the MNL shares
+\begin{equation}
+z_{r0}=f_r(x):=\frac{v_{r0}}{v_{r0}+\sum_{k\in K_r}v_{rk}x_k},\qquad z_{rj}=\frac{v_{rj}x_j}{v_{r0}+\sum_{k\in K_r}v_{rk}x_k}. \label{eq:shares}
+\end{equation}
+(If $x_j=0$ then $z_{rj}=0$; if $x_j=1$ the last two inequalities in \eqref{eq:mnl} give $z_{rj}=a_{rj}z_{r0}$, and \eqref{eq:sum} fixes $z_{r0}$.)
+
+\paragraph{Endogenous station--period loads.} The number of swap requests arriving at site $j$ in period $t$ in scenario $s$ is
+\begin{equation}
+D_{jts}(z)=\sum_{r:\ j\in K_r,\ t_{rj}=t} m_{rs}\,z_{rj}. \label{eq:load}
+\end{equation}
+The primitive uncertainty $m_{rs}$ is exogenous, but the loads that the second stage sees depend on the layout:
+opening a site earlier on a route pulls requests away from later sites and into earlier periods.
+Because \eqref{eq:load} is linear in $z$ and $z$ is an exact MILP-representable function of $x$, the problem remains a
+fixed-scenario two-stage stochastic program; no reweighting of scenario probabilities is required.
+(We therefore call the loads \emph{endogenous} rather than claiming decision-dependent probability distributions.)
+
+\subsection{Second stage: time-expanded battery inventory}
+For scenario $s$, with swaps served $u_{jt}$, full batteries on hand $F_{jt}$ and rebalanced batteries $g_{akt}$ on arcs $a\in A$,
+\begin{align}
+Q_s(y,D_s)=\max\ & \textstyle\sum_{j,t}u_{jt}-\epsilon\sum_{a,t}g_{at} \label{eq:Q}\\
+\text{s.t. } & F_{jt}-F_{j,t-1}+u_{jt}-u_{j,t-L}+\textstyle\sum_{a\in\delta^+(j)}g_{at}-\sum_{a\in\delta^-(j)}g_{a,t-\Delta}=y_j[t=1] && [\pi_{jt}] \nonumber\\
+& u_{jt}\le D_{jts} && [\rho_{jt}\ge0] \nonumber\\
+& \textstyle\sum_{a}g_{at}\le G && [\nu_t\ge0] \nonumber\\
+& u,F,g\ge0,\nonumber
+\end{align}
+where terms with non-positive time indices are zero. A swapped battery becomes available again $L$ periods later.
+The recourse is complete ($u=g=0$, $F_{jt}=y_j$ is feasible) and bounded.
+
+\paragraph{Full problem (sample average approximation).}
+\[
+\max_{x,y,z}\ \frac1{|S|}\sum_{s\in S} Q_s\bigl(y,\,D_s(z)\bigr)\quad\text{s.t. }\eqref{eq:budget}\text{--}\eqref{eq:mnl},\ x\in\{0,1\}^J,\ y\in\mathbb Z_+^J.
+\]
+
+\section{Benders decomposition}\label{sec:benders}
+\begin{prop}[Optimality cuts]\label{prop:cut}
+$Q_s$ is concave and piecewise linear in $(y,D_s)$. If $(\hat\pi,\hat\rho,\hat\nu)$ is an optimal dual solution at $(\hat y,\hat D)$, then for all feasible $(y,z)$
+\begin{equation}
+\theta_s\le \sum_j\hat\pi_{j1}y_j+\sum_{r}\sum_{j\in K_r}m_{rs}\,\hat\rho_{j,t_{rj}}\,z_{rj}+G\sum_t\hat\nu_t
+\label{eq:cut}
+\end{equation}
+is valid for the epigraph variable $\theta_s\le Q_s(y,D_s(z))$.
+\end{prop}
+\begin{proof}
+By LP duality $Q_s(y,D)=\min\{\sum_j\pi_{j1}y_j+\sum_{j,t}\rho_{jt}D_{jt}+G\sum_t\nu_t:(\pi,\rho,\nu)\in\Lambda\}$, where the dual
+feasible set $\Lambda$ does not depend on $(y,D)$. A minimum of affine functions is concave, and any point of $\Lambda$ gives an upper bound.
+Substituting \eqref{eq:load} gives \eqref{eq:cut}.
+\end{proof}
+The decision dependence enters the cut only through the coefficients $m_{rs}\hat\rho_{j,t_{rj}}$ on $z_{rj}$: the cut prices how valuable
+it is to attract class $r$ to site $j$ in its arrival period. In the implementation the supergradients are read from the duals of a
+single persistent Gurobi LP whose right-hand side is updated per scenario; their signs were verified by finite differences
+($\pm1$ perturbations of $y_j$ and $D_{jt}$ satisfy $Q(\cdot+1)-Q\le g\le Q-Q(\cdot-1)$).
+
+\paragraph{Master.} $\max \frac1{|S|}\sum_s\theta_s$ subject to \eqref{eq:budget}--\eqref{eq:mnl}, the initial bounds
+$\theta_s\le\sum_{j,t}D_{jts}(z)$, and cuts \eqref{eq:cut}.
+
+\section{Strengthening the MNL linearization}\label{sec:strength}
+For fractional $x$, \eqref{eq:mnl} is weak: the big-$M$-type lower bound $z_{rj}\ge a_{rj}z_{r0}-a_{rj}(1-x_j)$ is inactive, and
+$z_{rj}\le x_j$ allows a class to be captured almost entirely. The LP relaxation therefore lets the model believe that many more
+riders swap than is possible for any integer layout. We add two families of valid inequalities.
+
+\begin{prop}[Single-site share bound]\label{prop:haase}
+For all $r$ and $j\in K_r$, the inequality
+\begin{equation}
+z_{rj}\le \frac{v_{rj}}{v_{r0}+v_{rj}}\,x_j \label{eq:haase}
+\end{equation}
+is satisfied by every integer-feasible solution. It dominates $z_{rj}\le x_j$.
+\end{prop}
+\begin{proof}
+If $x_j=0$ then $z_{rj}=0$. If $x_j=1$, by \eqref{eq:shares} $z_{rj}=v_{rj}/(v_{r0}+v_{rj}+\sum_{k\ne j}v_{rk}x_k)\le v_{rj}/(v_{r0}+v_{rj})$.
+\end{proof}
+This bound is a standard element of linear reformulations of MNL capture models \cite{haase2014}.
+
+\begin{prop}[Tangent cuts on the outside option]\label{prop:tangent}
+$f_r(x)=v_{r0}/(v_{r0}+\sum_{k\in K_r}v_{rk}x_k)$ is convex on $\mathbb R^J_+$. Hence for any $\hat x\in[0,1]^J$,
+\begin{equation}
+z_{r0}\ \ge\ f_r(\hat x)+\nabla f_r(\hat x)^\top(x-\hat x),\qquad
+\frac{\partial f_r}{\partial x_k}(\hat x)=-\frac{v_{r0}v_{rk}}{\bigl(v_{r0}+\sum_{l}v_{rl}\hat x_l\bigr)^2}, \label{eq:tangent}
+\end{equation}
+is satisfied by every integer-feasible solution.
+\end{prop}
+\begin{proof}
+$f_r=h\circ\ell$ with $h(u)=v_{r0}/u$ convex and decreasing on $u>0$ and $\ell(x)=v_{r0}+\sum_kv_{rk}x_k$ affine and positive, so $f_r$ is convex
+and lies above each of its tangents. At integer $x$, $z_{r0}=f_r(x)$ by \eqref{eq:shares}.
+\end{proof}
+Inequality \eqref{eq:tangent} prevents the relaxation from setting the no-swap share below what any layout close to $\hat x$ can achieve;
+since $\sum_j z_{rj}=1-z_{r0}$, it bounds the total capture of class $r$ from above. Outer approximation of this kind is used for
+maximum-capture location under MNL in \cite{ljubic2018,mai2020}; here it is applied to a two-stage problem in which capture feeds a
+time-expanded recourse rather than the objective directly.
+
+\paragraph{Separation.} We add \eqref{eq:haase} for all $(r,j)$ up front ($\approx$3{,}500 rows), tangents at $\hat x=0$ and $\hat x=(P/|J|)\mathbf 1$,
+and then, at each LP iteration of the warm start (Section~\ref{sec:alg}), the tangents at the current LP point $\hat x$ for the classes with $\hat z_{r0}<f_r(\hat x)-10^{-6}$.
+
+\section{Algorithm}\label{sec:alg}
+\begin{algorithm}[h]\small
+\caption{Strengthened branch-and-Benders-cut}\label{alg:bbc}
+\begin{algorithmic}[1]
+\State Build the master with \eqref{eq:budget}--\eqref{eq:mnl}, $\theta_s\le\sum_{j,t}D_{jts}(z)$, and (optionally) \eqref{eq:haase} and initial tangents.
+\State \textbf{LP warm start:} relax integrality; repeat: solve the master LP; separate tangents \eqref{eq:tangent} at $\hat x$;
+form the in-out point $(\bar y,\bar z)\leftarrow\lambda(\hat y,\hat z)+(1-\lambda)(\bar y,\bar z)$, $\lambda=0.5$ \cite{benameur2007};
+solve every recourse LP at $(\bar y,D_s(\bar z))$ and add cuts \eqref{eq:cut}; stop when no tangent is violated and the LP bound is within $10^{-4}$ of the value at the separation point.
+\State Restore integrality; keep all cuts as rows of the master.
+\State \textbf{Single tree:} solve the master MILP with Gurobi; in the \texttt{MIPSOL} callback, for every scenario with $\hat\theta_s>Q_s(\hat y,D_s(\hat z))+10^{-6}\max(1,|Q_s|)$ add \eqref{eq:cut} as a lazy constraint.
+\State Return the incumbent; recompute its objective exactly from \eqref{eq:shares} and the recourse LPs.
+\end{algorithmic}
+\end{algorithm}
+Implementation notes: candidate solutions are clipped to $y\ge0$, $z\in[0,1]$ before the recourse is solved (solver tolerances can produce
+$y_j=-10^{-9}$, which makes the recourse infeasible); this is safe because \eqref{eq:cut} is valid for any dual-feasible solution.
+The recourse LP is solved by dual simplex and warm-started across scenarios.
+
+\section{Computational experiments}\label{sec:exp}
+\subsection{Instances}
+A $6\times2$\,km grid city (48 cells of $0.5$\,km), 24 candidate sites on alternate cells, $P=8$ cabinets, $Y=200$ batteries ($\bar y=40$),
+$|T|=24$ periods of 30 minutes from 10:00, $L=4$ (2\,h charge), 130 rebalancing arcs between sites at most 1\,km apart, $G=10$.
+Demand is synthetic but structured:
+\begin{itemize}
+\item 250 sampled legs, each either a \emph{delivery} leg (restaurant $\to$ customer) or a \emph{repositioning} leg (last drop-off $\to$ next restaurant,
+with a distance-decaying choice of restaurant), with probability $1/2$ each;
+\item start periods follow a two-peak (lunch, dinner) order profile; lunch customers are concentrated in office areas and dinner customers in residential areas;
+\item four state-of-charge bins (0.5, 1, 2, 3.5\,km of range above the reserve), giving $|R|=1{,}000$ classes with on average 3.5 feasible sites;
+about 1{,}200 swap needs per day;
+\item scenarios: $m_{rs}\sim\text{Poisson}\bigl(\bar m_r\,\xi_s\,\eta_{s,g(r),b(r)}\bigr)$ with a day factor $\xi_s$ and a (region, time block) factor $\eta$, both log-normal.
+\end{itemize}
+MNL parameters: $v_{rj}=e^{-2d_{rj}}$ for detour $d_{rj}\le0.75$\,km, $v_{r0}=e^{-2\cdot0.75}e^{0.8(e_r-0.5)}$.
+All runs use Gurobi 14.0 with 10 threads on an Apple-silicon laptop (24\,GB), relative MIP gap $10^{-4}$.
+
+\subsection{Relaxation strength}
+Table~\ref{tab:lp} reports the LP bound of the master after the Kelley/in-out warm start, i.e.\ the LP relaxation of the full problem,
+with and without the inequalities of Section~\ref{sec:strength}. The two strengthened implementations (extensive form and Benders master) reach identical bounds,
+which serves as a consistency check.
+\begin{table}[h]\centering\small
+\caption{LP bound vs.\ optimum, $|S|=30$ (relative gap in parentheses).}\label{tab:lp}
+\begin{tabular}{crrr}
+\toprule
+Instance & Optimum & LP bound, base formulation & LP bound, strengthened \\ \midrule
+0 & 435.00 & 559.9 (28.7\%) & 437.10 (0.48\%) \\
+1 & 429.91 & 559.2 (30.1\%) & 431.63 (0.40\%) \\
+2 & 416.41 & 547.5 (31.5\%) & 419.59 (0.76\%) \\
+3 & 418.65 & 572.6 (36.8\%) & 423.40 (1.13\%) \\
+4 & 450.22 & 600.0 (33.3\%) & 453.73 (0.78\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Solution time}
+\begin{table}[h]\centering\small\setlength{\tabcolsep}{4pt}
+\caption{Wall-clock seconds (B\&B nodes), $|S|=30$; time limit 1{,}800\,s. EF: extensive form (132.7k variables, 46.8k rows); +S: with
+strengthening; BBC: branch-and-Benders-cut. All methods that finished return the same optimum.}\label{tab:time}
+\begin{tabular}{crrrr}
+\toprule
+Instance & EF & EF+S & BBC & BBC+S \\ \midrule
+0 & 361 (770) & 174 (7) & 1{,}398 (6{,}074) & \textbf{101} (1) \\
+1 & 364 (795) & 249 (3) & 783 (3{,}612) & \textbf{93} (1) \\
+2 & 472 (1{,}216) & 231 (61) & 1{,}091 (6{,}792) & \textbf{109} (165) \\
+3 & 491 (1{,}168) & 282 (273) & limit, gap 45\% & \textbf{114} (1{,}769) \\
+4 & 1{,}441 (604) & 250 (101) & limit, gap 65\% & \textbf{86} (629) \\ \midrule
+Mean & 626 & 237 & --- & \textbf{101} \\
+\bottomrule
+\end{tabular}
+\end{table}
+\noindent Observations:
+\begin{itemize}
+\item \textbf{Decomposition alone does not help.} Without strengthening, branch-and-Benders-cut is slower than the extensive form and fails on two instances:
+the recourse LPs are cheap (under 15\,s in total per run), and the time goes into a master whose relaxation is 29--37\% above the optimum.
+\item \textbf{Strengthening alone helps the extensive form} ($2.6\times$ on average, nodes reduced by one to two orders of magnitude).
+\item \textbf{Together they are complementary:} BBC+S is the fastest on every instance, $6.2\times$ faster than EF on average (3.6--16.8$\times$) and $2.3\times$ faster than EF+S.
+The LP warm start takes 13--22\,s and generates 540--690 Benders cuts and 4{,}200--5{,}800 tangent cuts; the tree then needs 88--690 lazy cuts.
+\end{itemize}
+
+\subsection{Scalability}
+\begin{table}[h]\centering\small\setlength{\tabcolsep}{5pt}
+\caption{Wall-clock seconds (B\&B nodes), instances 0--2, time limit 3{,}600\,s, 10 threads. Extensive-form size:
+432k variables / 129k rows ($|S|=100$), 1.29M variables / 364k rows ($|S|=300$). For runs stopped at the limit, the gap is Gurobi's relative MIP gap.}\label{tab:scal}
+\begin{tabular}{ccrrr}
+\toprule
+$|S|$ & Instance & EF & EF+S & BBC+S \\ \midrule
+100 & 0 & 3{,}218 (1{,}294) & \textbf{324} (45) & 925 (13) \\
+100 & 1 & 3{,}332 (1{,}395) & 471 (80) & \textbf{206} (289) \\
+100 & 2 & 3{,}443 (1{,}277) & 368 (48) & \textbf{261} (1{,}644) \\ \midrule
+300 & 0 & limit, gap 36.6\% & 2{,}176 (57) & \textbf{920} (135) \\
+300 & 1 & limit, gap 61.2\% & 1{,}909 (61) & \textbf{907} (1{,}357) \\
+300 & 2 & limit, gap 70.7\% & limit, gap 0.1\% & \textbf{657} (1{,}047) \\
+\bottomrule
+\end{tabular}
+\end{table}
+\noindent Observations:
+\begin{itemize}
+\item \textbf{Strengthening is the robust gain.} At $|S|=100$ the plain extensive form needs 3{,}200--3{,}450\,s per instance;
+with the inequalities it needs 324--471\,s (about $9\times$ faster). The strengthened LP bound stays 0.5--0.7\% above the optimum at every $|S|$.
+\item \textbf{Decomposition pays off as $|S|$ grows, not uniformly.} At $|S|=100$ EF+S and BBC+S are comparable
+(means 388\,s and 464\,s; BBC+S is faster on two of three instances but takes 925\,s on instance 0).
+At $|S|=300$ the extensive form grows to 1.29M variables: EF+S needs 1{,}900--2{,}200\,s or reaches the limit, and plain EF ends at the limit on all three instances with gaps of 37--71\%,
+whereas BBC+S solves all three instances in 657--920\,s.
+\item \textbf{Where BBC+S spends its time.} The master problem has the same size for every $|S|$ apart from the $|S|$ variables $\theta_s$ and the cuts.
+Recourse LPs take 15--31\,s in total even at $|S|=300$ (9{,}000--16{,}800 solves); the LP warm start takes 100--170\,s; the rest is master branching and re-solves.
+\item All methods that finished agree on the optimal value to within the 0.01\% gap tolerance (e.g.\ 427.25--427.29 on instance 0, $|S|=100$).
+\end{itemize}
+
+\section{Case study: Manhattan and western Brooklyn}\label{sec:nyc}
+This section replaces the grid city with public data for New York and uses the 2024 pilot \cite{dotpilot} for calibration and validation.
+Code: \texttt{nyc/} in the accompanying repository.
+
+\subsection{Data and instances}
+\begin{itemize}
+\item \textbf{Geography.} Manhattan and the part of Brooklyn within 6.5\,km of Downtown Brooklyn, in 0.5\,km cells of a local planar projection
+rotated by $29^\circ$ to the Manhattan street grid (557 cells). Travel distance is $L_1$ in the rotated frame, a proxy for street-network distance.
+\item \textbf{Cell weights.} 17{,}507 restaurants (DOHMH restaurant inspection results \cite{dohmh}, deduplicated by establishment),
+2.65 million jobs (LEHD LODES8 workplace area characteristics, 2021 \cite{lodes}; lunch customers) and 1.20 million employed residents
+(LODES8 residence area characteristics; dinner customers).
+\item \textbf{Rider legs.} 300 sampled legs per instance, in three kinds:
+\emph{commute-in} from home (or a bridgehead) to the first restaurant of a shift, before lunch or dinner (mean length 9.0\,km);
+\emph{order} legs, either deliveries from a restaurant to a customer cell drawn by a gravity model (1.5\,km decay) or repositioning
+to the next restaurant (2.4\,km); and \emph{commute-out} after a shift (10.0\,km).
+Home locations follow the pilot's baseline survey: Brooklyn 28\%, Manhattan 26\% (mostly Upper Manhattan), Queens 22\%, Bronx 22\% \cite{dotpilot};
+Queens and Bronx riders enter Manhattan at bridgeheads, and Brooklyn riders who work in Manhattan cross one of the three East River bridges.
+Each leg has four state-of-charge levels, which gives 1{,}200 rider classes; the mean number of route-feasible sites per class is 1.76.
+\item \textbf{Candidates.} 40 sites: the five pilot sites, three areas that pilot participants asked for (Midtown, Upper East Side,
+Upper West Side) \cite{dotpilot}, and 32 cells chosen alternately by restaurant count and by leg traffic, at least 1\,km apart.
+32.7\% of the daily swap need passes no candidate within the detour limit, so no layout can serve it.
+\item \textbf{Budget and recourse.} Ten sites, 240 batteries, at most 32 per site; 30 half-hour periods from 9:00 to midnight;
+daily need 4{,}000 swaps with Cox--Poisson day, region and time-block shocks. Battery supply is binding by design:
+in a preliminary instance (before calibration), 1.5 times the batteries raised the optimal number of swaps served by 8\%.
+\item \textbf{Power cap.} The pilot found that electrical supply limited capacity at its busiest site \cite{dotpilot}. The recourse therefore gains
+charging starts $c_{jt}$ and a depleted-battery queue $E_{jt}$, with
+$F_{jt}=F_{j,t-1}-u_{jt}+c_{j,t-L}+(\text{rebalancing})$, $E_{jt}=E_{j,t-1}+u_{jt}-c_{jt}$ and
+$\sum_{\tau=t-L+1}^{t}c_{j\tau}\le P_j$ (batteries charging at once). Without the cap, $c=u$ is optimal and the model reduces to
+\eqref{eq:Q}. The cut \eqref{eq:cut} needs no change, because the new right-hand sides are constants.
+\end{itemize}
+
+\subsection{Calibration and validation}
+Leg-kind shares and shift windows were chosen by grid search (two rounds, 32 and 16 settings, five instances each, $|S|=20$) to minimize the $L_1$
+distance between the model's hourly swap shares and the pilot's (Figure~3 of \cite{dotpilot}, read from the chart, swap vendors averaged),
+with the pilot's four swap sites open and 32 batteries each.
+The chosen setting is 25\% commute-in, 65\% order and 10\% commute-out legs.
+The shares of each pilot site in total swaps (Figure~6 of \cite{dotpilot}) were \emph{not} used in calibration and serve as validation.
+Averaged over the five instances and 100 out-of-sample scenarios each:
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+Share of swaps (\%) & Cooper Sq. & Essex Market & Plaza Am. & Army Term.\\
+\midrule
+Model (32 batteries each) & 41.1 & 27.8 & 24.6 & 6.6\\
+Pilot, PopWheels & 52 & 20 & 25 & 3\\
+Pilot, Swobbee & 67 & 23 & 9 & 1\\
+\bottomrule
+\end{tabular}
+\end{center}
+The model's order (Cooper, Essex, Plaza, Army Terminal) matches Swobbee's; PopWheels has Plaza ahead of Essex. The model and both vendors agree
+on the most- and least-used sites, and the model understates Cooper Square's dominance.
+This is weak evidence. Restaurant counts within 1.5\,km of the four sites (2{,}541, 1{,}914, 211 and 93) give the same order, so the ranking
+follows largely from geography. The model differs from density in magnitude. Density would give Plaza de las Am\'ericas a small share; the model gives 24.6\%,
+because Upper Manhattan residents and Bronx commuters pass it. This is close to PopWheels' 25\% but far from Swobbee's 9\%.
+The home-location parameters behind it were set once from the pilot survey and not tuned. The calibration runs printed site shares, but the
+setting chosen had the better hourly fit and the \emph{worse} site-share fit of the two rounds, so site shares did not drive the choice.
+The comparison is therefore a plausibility check, not an independent validation.
+The hourly profile is matched only partly (correlation 0.48 with the pilot). In the pilot, swaps \emph{lead} the order peaks (start of shift). In the model,
+the order legs make up 65\% of the need, so swaps coincide with the peaks. Because a rider here is a set of independent legs, not a person
+whose battery carries over from one leg to the next, the model cannot reproduce this lead. This is a structural limitation, which the agent-based
+simulator is meant to address.
+
+\subsection{Results}
+For each instance ($|S|=30$ in-sample scenarios; seeds 0--4) we compare four layouts, each evaluated on 100 out-of-sample scenarios:
+the optimum of the full model; the ten candidates with the highest restaurant counts (\emph{density}); the eight pilot and requested sites
+(\emph{pilot+requested}); and, for scale, the pilot's four swap sites with 32 batteries each. Battery allocations of the first three layouts are optimized
+by the same branch-and-Benders-cut with the sites fixed.
+\begin{table}[ht]\centering\small
+\caption{NYC case study: swaps served out of sample, as \% of daily need (100 scenarios per instance).}\label{tab:nyc}
+\begin{tabular}{llrrrrrr}
+\toprule
+Power cap & Layout & seed 0 & 1 & 2 & 3 & 4 & mean\\
+\midrule
+none & optimized (BBC+S) & 18.3 & 17.5 & 15.9 & 16.9 & 18.4 & 17.4\\
+     & density           & 12.7 & 12.2 & 11.5 & 11.3 & 11.5 & 11.9\\
+     & pilot+requested   &  6.6 &  8.1 &  7.6 &  9.0 &  8.2 &  7.9\\
+     & pilot 4 sites     &  2.9 &  4.1 &  3.1 &  2.5 &  3.5 &  3.2\\
+\midrule
+$P_j=8$ & best found by BBC+S in 1\,h & 15.0 & 13.8 & 12.1 & 14.8 & 10.3 & 13.2\\
+     & density           & 12.2 & 11.8 & 11.4 & 11.2 & 11.0 & 11.5\\
+     & pilot+requested   &  6.6 &  7.9 &  7.5 &  8.7 &  8.1 &  7.8\\
+     & unconstrained optimum, kept & 15.4 & 15.2 & 14.5 & 14.9 & 14.5 & 14.9\\
+     & \quad batteries re-optimized under cap & 15.5 & 15.2 & 14.5 & 14.9 & 14.5 & 14.9\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{itemize}
+\item \textbf{Without a power cap} every instance is solved to optimality (gap $<0.01\%$) in 72--514\,s.
+In-sample and out-of-sample values agree within 5\% (e.g.\ 730 vs.\ 713 swaps on seed 0).
+The optimal layout serves 47\% more swaps than density-based siting (range 38--60\% across instances) and 2.2 times as many as the pilot and requested sites.
+Sites of the pilot+requested layout carry 1--100 swaps per day (the Brooklyn Army Terminal 1--21, Midtown 77--100), whereas every site of the
+optimal layouts carries 44--123. Two traffic-ranked cells are open in all five optimal layouts and Midtown in four; only two of the eight pilot and requested
+sites appear in more than one optimal layout (Midtown and the Upper East Side).
+\item \textbf{SAA quality.} For each instance we solved $M=10$ independent SAA problems with 30 scenarios each (50 solves, 13--97\,s, all within a 0.01\% MIP gap)
+and computed the bounds of \cite{mak1999,kleywegt2002}. The upper bound on the true optimum is the mean of the 10 optimal values plus a one-sided $t$ margin. For the lower bound,
+the best of the 10 solutions on 200 separate scenarios is evaluated on 1{,}000 fresh scenarios. With 95\% confidence, the selected layout is within
+1.5--4.5\% of the true optimum. The gap mostly reflects the sampling error of the upper bound (standard error about 8 swaps). The 10 replications
+yield only 2--4 distinct layouts per instance.
+\item \textbf{With the power cap} ($P_j=8$ batteries charging at once) the problem is much harder: BBC+S reaches the 1-hour limit on every instance
+with gaps of 5--64\%, and its incumbents (mean 13.2\%) are worse on every instance than simply keeping the unconstrained optimum (mean 14.9\%).
+Re-optimizing that layout's batteries under the cap takes 18--31\,s and changes almost nothing ($\le 0.06$ points), so the cap affects
+how many swaps a site can turn around, not where the batteries should be.
+Two conclusions follow. (i) The cap costs at most 2.5 points of served need (17.4\% $\to$ at least 14.9\%), a first estimate of what the pilot's
+power limitation means at network scale. (ii) The power rows break what made the unconstrained problem easy: on seed 0 the root bound is 690
+against a final incumbent of 585. A primal start from the unconstrained optimum, which is always feasible, is an obvious first fix. Because of the
+open gaps, we cannot yet say how far that layout is from the optimum under the cap.
+\end{itemize}
+
+\section{Limitations and next steps}
+\begin{itemize}
+\item \textbf{Data.} The instances of Section~\ref{sec:exp} are synthetic. The NYC case study (Section~\ref{sec:nyc}) uses public data for
+geography, but rider legs, state of charge and choice parameters are still assumed; distances are $L_1$ on a rotated grid, not shortest paths on the street network;
+and the calibration target was read from a chart.
+\item \textbf{Value of route-based modeling is modest so far.} In preliminary experiments with a simpler grid-city demand model, layouts from the route-based model served
+0--1\% (median) more swaps out of sample than a zone-based choice model, and up to 3--7\% only in regimes with dispersed origins and
+non-binding battery supply. This comparison also changes the inventory model at the same time and should be repeated with a zone model that uses the same
+time-expanded recourse.
+\item \textbf{Calibration against the 2024 pilot.} Of the pilot's targets \cite{dotpilot}, the NYC case study agrees on the most- and least-used pilot sites
+(largely implied by restaurant density) but not on the timing (i) below; (ii) and (iv) are built into the NYC instances:
+(i) swap demand peaks \emph{before} delivery peaks (11\,a.m., 4--5\,p.m., 9\,p.m.), i.e.\ riders swap at the start of a shift, whereas in our instances swaps
+occur on delivery legs during the lunch and dinner peaks; (ii) 73\% of participants live outside Manhattan but deliver mainly in Lower and Midtown
+Manhattan, and the Washington Heights site peaked at 9\,p.m., consistent with swapping on the way home, which supports the home/commute
+origin regimes in which route-based siting mattered most in those preliminary experiments; (iii) active users made 8--14 swaps per week; (iv) at the busiest site
+the binding limit was electrical supply, which suggests a per-site charging-power constraint in the recourse.
+\item \textbf{Anticipative recourse.} The second stage is solved with the whole day's loads known. Anticipation matters only through rebalancing.
+Without rebalancing ($G=0$), serving every request for which a charged battery is on hand is optimal: batteries are identical and each swap
+occupies one for exactly $L$ periods, so an exchange argument applies. The recourse value then equals that of a non-anticipative
+first-come-first-served policy, and in the NYC instances the two agree exactly on all 10 layout--seed pairs tested. A non-anticipative operator who rebalances therefore serves between
+the $G=0$ value and the model's value. For the optimal NYC layouts (no power cap, out of sample) the two differ by 3.7--11.6\%; for density-based layouts, by 1.8--6.4\%.
+Under the purely non-anticipative policy without rebalancing, the optimal layouts still serve 37\% more swaps than density-based siting (28--52\%),
+compared with 47\% under the model's recourse. Part of the advantage of the optimal layouts thus relies on good rebalancing. With rebalancing, the LP may in principle leave a request unserved while a charged battery is on hand, so that a van can move that battery elsewhere.
+In the solutions Gurobi returns, this happens for 4--15 swaps per day. When ties are broken toward earlier service, the optimal value is
+unchanged and such withholding drops to at most 0.24 swaps per day. So it is almost entirely an artifact of alternative optima, not something the value relies on.
+\item \textbf{Power-capped instances.} Branch-and-Benders-cut does not close the gap within an hour once the power cap is added
+(Section~\ref{sec:nyc}). Next: a warm start from the unconstrained optimum, and valid inequalities that bound each site's throughput by its charging capacity.
+\item \textbf{Static choice.} Attractions do not depend on expected waiting; congestion feedback is left to simulation.
+\item \textbf{SAA quality.} Optimality-gap estimates (Section~\ref{sec:nyc}) exist only for the NYC instances without the power cap; more replications would tighten them.
+\item \textbf{Extensions.} Projecting out $z$ and cutting directly in $x$ (submodular cuts \cite{ljubic2018}); an equity constraint (regional service floors) and the efficiency--equity frontier.
+\end{itemize}
+
+\begin{thebibliography}{9}\small
+\bibitem{benameur2007} W.~Ben-Ameur, J.~Neto. Acceleration of cutting-plane and column generation algorithms: applications to network design. \emph{Networks} 49(1):3--17, 2007.
+\bibitem{dohmh} NYC Department of Health and Mental Hygiene. DOHMH New York City Restaurant Inspection Results. NYC Open Data (dataset 43nn-pn8j).
+\bibitem{lodes} U.S. Census Bureau. LEHD Origin-Destination Employment Statistics (LODES), version 8, New York, 2021.
+\bibitem{dotpilot} NYC Department of Transportation. \emph{Safer Charging, Safer Deliveries: Lessons from NYC DOT's Public E-Bike Charging Pilot}. 2024.
+\url{https://www.nyc.gov/html/dot/downloads/pdf/safer-charging-safer-deliveries.pdf}.
+\bibitem{haase2014} K.~Haase, S.~M\"uller. A comparison of linear reformulations for multinomial logit choice probabilities in facility location models. \emph{European Journal of Operational Research} 232(3):689--691, 2014.
+\bibitem{mak1999} W.-K.~Mak, D.~P.~Morton, R.~K.~Wood. Monte Carlo bounding techniques for determining solution quality in stochastic programs. \emph{Operations Research Letters} 24(1--2):47--56, 1999.
+\bibitem{kleywegt2002} A.~J.~Kleywegt, A.~Shapiro, T.~Homem-de-Mello. The sample average approximation method for stochastic discrete optimization. \emph{SIAM Journal on Optimization} 12(2):479--502, 2002.
+\bibitem{nycdot} NYC Department of Transportation. E-Bike Programs: E-Bike Battery Swapping and Charging Cabinets on Public Sidewalks.
+\url{https://www.nyc.gov/html/dot/html/bicyclists/ebikeprograms.shtml}, accessed December 2026.
+\bibitem{ljubic2018} I.~Ljubi\'c, E.~Moreno. Outer approximation and submodular cuts for maximum capture facility location problems with random utilities. \emph{European Journal of Operational Research} 266(1):46--56, 2018.
+\bibitem{mai2020} T.~Mai, A.~Lodi. A multicut outer-approximation approach for competitive facility location under random utilities. \emph{European Journal of Operational Research} 284(3):874--881, 2020.
+\end{thebibliography}
+\end{document}
