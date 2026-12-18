@@ -64,7 +64,7 @@ choice variables; and the recourse is a time-expanded inventory network with cha
 \cite{haase2014,ljubic2018}, which close almost all of the relaxation gap (Section~\ref{sec:strength}).
 \item A branch-and-Benders-cut implementation (Gurobi lazy-constraint callbacks, persistent recourse LP, in-out stabilized LP warm start)
 and computational evidence that strengthening and decomposition are complementary (Section~\ref{sec:exp}).
-\item A data-driven NYC case study with a per-site charging-power constraint, calibrated to and validated against the 2024 pilot (Section~\ref{sec:nyc}).
+\item A data-driven NYC case study with a per-site charging-power constraint, calibrated to the 2024 pilot's hourly swap profile, with a plausibility check against its site shares (Section~\ref{sec:nyc}).
 \end{enumerate}
 
 \section{Model}\label{sec:model}
@@ -291,7 +291,7 @@ Recourse LPs take 15--31\,s in total even at $|S|=300$ (9{,}000--16{,}800 solves
 \end{itemize}
 
 \section{Case study: Manhattan and western Brooklyn}\label{sec:nyc}
-This section replaces the grid city with public data for New York and uses the 2024 pilot \cite{dotpilot} for calibration and validation.
+This section replaces the grid city with public data for New York and uses the 2024 pilot \cite{dotpilot} for calibration and a plausibility check.
 Code: \texttt{nyc/} in the accompanying repository.
 
 \subsection{Data and instances}
@@ -321,12 +321,12 @@ $\sum_{\tau=t-L+1}^{t}c_{j\tau}\le P_j$ (batteries charging at once). Without th
 \eqref{eq:Q}. The cut \eqref{eq:cut} needs no change, because the new right-hand sides are constants.
 \end{itemize}
 
-\subsection{Calibration and validation}
+\subsection{Calibration and plausibility check}
 Leg-kind shares and shift windows were chosen by grid search (two rounds, 32 and 16 settings, five instances each, $|S|=20$) to minimize the $L_1$
 distance between the model's hourly swap shares and the pilot's (Figure~3 of \cite{dotpilot}, read from the chart, swap vendors averaged),
 with the pilot's four swap sites open and 32 batteries each.
 The chosen setting is 25\% commute-in, 65\% order and 10\% commute-out legs.
-The shares of each pilot site in total swaps (Figure~6 of \cite{dotpilot}) were \emph{not} used in calibration and serve as validation.
+The shares of each pilot site in total swaps (Figure~6 of \cite{dotpilot}) were \emph{not} used in calibration and serve as a plausibility check.
 Averaged over the five instances and 100 out-of-sample scenarios each:
 \begin{center}\small
 \begin{tabular}{lcccc}
